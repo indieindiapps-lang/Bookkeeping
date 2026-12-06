@@ -8,7 +8,7 @@
  * Never trust the uid/username from Pi.authenticate directly.
  * Only the values the backend got from Pi are authoritative.
  */
-import { authApi, piPaymentsApi } from "./api";
+import { API_URL, ApiError, authApi, piPaymentsApi } from "./api";
 import type { PiLoginResponse } from "../types";
 
 export interface PiSession {
@@ -77,14 +77,27 @@ export async function signInWithPi(): Promise<PiSession> {
   await ensurePiInitialized();
 
   // STEP 1b – Authenticate: request "username" and "payments" scopes
-  const piAuth = await window.Pi.authenticate(
-    ["username", "payments"],
-    onIncompletePaymentFound
-  );
+  let piAuth: Awaited<ReturnType<typeof window.Pi.authenticate>>;
+  try {
+    piAuth = await window.Pi.authenticate(["username", "payments"], onIncompletePaymentFound);
+  } catch (err) {
+    // Say which step failed: Pi's own sign-in (before our server is called).
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Pi sign-in failed: ${msg}`);
+  }
 
   // STEP 2 – The backend verifies the token with Pi (/v2/me) and opens a session (AUD-01).
   // This works for any Pi app (Testnet, Mainnet, Sandbox), unlike the App Studio exchange,
   // which can only verify tokens of its own app.
-  const res = await authApi.piLogin(piAuth.accessToken);
+  let res: PiLoginResponse;
+  try {
+    res = await authApi.piLogin(piAuth.accessToken);
+  } catch (err) {
+    // Say which step failed: our server (status + code + the server it called).
+    if (err instanceof ApiError) {
+      throw new Error(`Server error ${err.status} ${err.code}: ${err.message} (${API_URL})`);
+    }
+    throw err;
+  }
   return { sessionToken: res.sessionToken, user: res.piUser, backendUser: res.user };
 }
