@@ -5,6 +5,8 @@ import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
 
 export default defineConfig({
+  // Variables starting with VITE_ or V_ are built into the frontend (V_ for hosts that refuse VITE_ names).
+  envPrefix: ["VITE_", "V_"],
   plugins: [react(), tailwindcss()],
   resolve: {
     extensions: ['.js', '.jsx', '.ts', '.tsx', '.json'],

@@ -22,9 +22,10 @@ import type {
   User,
 } from "../types";
 
-export const API_URL =
-  (import.meta as { env?: { VITE_API_URL?: string } }).env?.VITE_API_URL ??
-  "http://localhost:3001";
+// V_API_URL (set on the host, e.g. Vercel, which refuses names starting with VITE_) comes first:
+// .env.local sets VITE_API_URL to localhost and is loaded in every build.
+const env = (import.meta as { env?: { VITE_API_URL?: string; V_API_URL?: string } }).env;
+export const API_URL = env?.V_API_URL ?? env?.VITE_API_URL ?? "http://localhost:3001";
 
 const TOKEN_KEY = "bk_session_token";
 const WALLET_KEY = "bk_wallet_address";

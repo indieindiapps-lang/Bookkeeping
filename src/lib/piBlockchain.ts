@@ -191,7 +191,8 @@ async function fetchHorizonWithTimeout(
  * the backend proxy has the matching PI_NETWORK setting.
  */
 export const PI_NETWORK: "mainnet" | "testnet" =
-  (import.meta as { env?: { VITE_PI_NETWORK?: string } }).env?.VITE_PI_NETWORK === "mainnet"
+  ((import.meta as { env?: { VITE_PI_NETWORK?: string; V_PI_NETWORK?: string } }).env?.V_PI_NETWORK ??
+    (import.meta as { env?: { VITE_PI_NETWORK?: string } }).env?.VITE_PI_NETWORK) === "mainnet"
     ? "mainnet"
     : "testnet";
 const PI_HORIZON_URL = `https://api.${PI_NETWORK}.minepi.com`;
