@@ -1,0 +1,315 @@
+import type { Request, Response, NextFunction } from "express";
+import { randomUUID } from "crypto";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../lib/prisma";
+import { serializeUser } from "../lib/serializers";
+import { AUTOMATIC_FETCH_LIMIT, sendAutomaticFetchLimitReached } from "../lib/limits";
+import { config } from "../lib/config";
+import { ledgerLockKey, normalizeAddress } from "../lib/paymentIntents";
+import { lockKeys, LOCKED_TX_OPTIONS } from "./transactions.controller";
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h
+
+/**
+ * GET /api/users/:walletAddress
+ * Upsert user by wallet address, create a session, return { user, sessionToken }.
+ * Resolves G-001 (session tokens) and OQ-001 (upsert on GET).
+ */
+export async function getOrCreateUser(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    // AUD-01: this login trusts whatever id it is given. It stays only for the API tests
+    // (ALLOW_UID_LOGIN=true); everyone else signs in with a Pi-verified token (POST /api/auth/pi).
+    if (!config.allowUidLogin) {
+      res.status(410).json({
+        error: "UID_LOGIN_DISABLED",
+        message: "This sign-in method was removed. Sign in with Pi instead.",
+      });
+      return;
+    }
+    const { walletAddress } = req.params;
+
+    // upsert with an empty update runs as SELECT-then-INSERT, so two first logins at the
+    // same moment can both try the INSERT. The loser gets P2002: read the row the winner made.
+    const user = await prisma.user
+      .upsert({
+        where: { piWalletAddress: walletAddress },
+        update: {},
+        create: { piWalletAddress: walletAddress },
+      })
+      .catch((err: unknown) => {
+        if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+          return prisma.user.findUniqueOrThrow({ where: { piWalletAddress: walletAddress } });
+        }
+        throw err;
+      });
+
+    const token = randomUUID();
+    const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+
+    await prisma.session.create({
+      data: { token, userId: user.id, expiresAt },
+    });
+
+    // The body carries a bearer token: browsers and proxies must not cache it.
+    res.set("Cache-Control", "no-store");
+    res.status(200).json({
+      user: serializeUser(user),
+      sessionToken: token,
+      expiresAt: expiresAt.toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * PUT /api/users/:walletAddress
+ * Update display name. Only the authenticated user may update themselves.
+ */
+export async function updateUser(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const { walletAddress } = req.params;
+    const { displayName } = req.body as { displayName: string };
+
+    // Ownership: authenticated user must match the wallet address in the URL.
+    // 404, not 403, for other users (same answer whether or not that user exists).
+    if (req.user!.piWalletAddress !== walletAddress) {
+      res.status(404).json({ error: "NOT_FOUND", message: "User not found" });
+      return;
+    }
+
+    const user = await prisma.user.update({
+      where: { piWalletAddress: walletAddress },
+      data: { displayName },
+    });
+
+    res.status(200).json({ user: serializeUser(user) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+function sendWalletAlreadyUsed(res: Response): void {
+  res.status(409).json({
+    error: "WALLET_ALREADY_USED",
+    message: "This wallet address is already linked to another account",
+  });
+}
+
+/** Saves of a new wallet address allowed per user: the first entry plus two changes. */
+const WALLET_SAVE_LIMIT = 3;
+
+function sendWalletLimitReached(res: Response): void {
+  res.status(409).json({
+    error: "WALLET_CHANGE_LIMIT",
+    message: "You have reached the limit.",
+  });
+}
+
+/**
+ * PUT /api/users/me/wallet { walletPublicKey, confirmReset? }
+ * Save (or clear with null) the signed-in user's own public Pi wallet address.
+ * Pi doesn't share it with apps, so the user types it in Settings. It's used to keep
+ * only payments between the user's wallet and a contact's wallet (Automatic scan).
+ * Unique: one account per address (in-app payments find the receiver by it). An address
+ * another user has → 409 WALLET_ALREADY_USED.
+ *
+ * Changing an address the user already has (to another one, or clearing it) wipes the
+ * user's ledger: without confirmReset: true → 409 WALLET_CHANGE_NEEDS_CONFIRM (nothing
+ * changes); with it, in one DB transaction: hard-delete all their transactions (soft-deleted
+ * ones too) and contacts, cancel their own pending sent intents, set ledgerResetAt = now and
+ * save the address → 200 { user, reset: true }. Intents are never deleted (the other party's
+ * History keeps them); this user's History hides the ones created before ledgerResetAt.
+ * First-time add or the same address again: no wipe, no confirm needed.
+ */
+export async function updateMyWallet(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const userId = req.user!.id;
+    const { walletPublicKey, confirmReset } = req.body as {
+      walletPublicKey: string | null;
+      confirmReset?: boolean;
+    };
+
+    const findOtherOwner = async (db: Prisma.TransactionClient): Promise<boolean> => {
+      if (walletPublicKey === null) return false;
+      const owner = await db.user.findUnique({ where: { walletPublicKey }, select: { id: true } });
+      return !!owner && owner.id !== userId;
+    };
+
+    if (await findOtherOwner(prisma)) {
+      sendWalletAlreadyUsed(res);
+      return;
+    }
+
+    const current = await prisma.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: { walletPublicKey: true, walletAddressSaves: true },
+    });
+    const isChange =
+      current.walletPublicKey !== null &&
+      (walletPublicKey === null || normalizeAddress(walletPublicKey) !== normalizeAddress(current.walletPublicKey));
+    // A save that stores a new address (first entry, or a change to a different one) uses up
+    // one of the WALLET_SAVE_LIMIT saves. Re-saving the same address or clearing it doesn't.
+    const isNewAddress =
+      walletPublicKey !== null &&
+      (current.walletPublicKey === null || normalizeAddress(walletPublicKey) !== normalizeAddress(current.walletPublicKey));
+
+    if (isNewAddress && current.walletAddressSaves >= WALLET_SAVE_LIMIT) {
+      sendWalletLimitReached(res);
+      return;
+    }
+
+    if (!isChange) {
+      if (isNewAddress) {
+        // Counted atomically: a concurrent save can't slip past the limit.
+        const { count } = await prisma.user.updateMany({
+          where: { id: userId, walletAddressSaves: { lt: WALLET_SAVE_LIMIT } },
+          data: { walletPublicKey, walletAddressSaves: { increment: 1 } },
+        });
+        if (count === 0) {
+          sendWalletLimitReached(res);
+          return;
+        }
+        const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
+        res.status(200).json({ user: serializeUser(user) });
+        return;
+      }
+      const user = await prisma.user.update({ where: { id: userId }, data: { walletPublicKey } });
+      res.status(200).json({ user: serializeUser(user) });
+      return;
+    }
+
+    if (confirmReset !== true) {
+      res.status(409).json({
+        error: "WALLET_CHANGE_NEEDS_CONFIRM",
+        message: "Changing your wallet address deletes all your contacts and transactions. Confirm to continue.",
+      });
+      return;
+    }
+
+    const user = await prisma.$transaction(async (tx) => {
+      // Same lock as the in-app payment confirm / contact back-fill: no ledger row for this
+      // user is written between the wipe and ledgerResetAt being set.
+      await lockKeys(tx, [ledgerLockKey(userId)]);
+      // Checked again inside the transaction, before anything is deleted.
+      if (await findOtherOwner(tx)) return null;
+      if (isNewAddress) {
+        const fresh = await tx.user.findUniqueOrThrow({ where: { id: userId }, select: { walletAddressSaves: true } });
+        if (fresh.walletAddressSaves >= WALLET_SAVE_LIMIT) return "limit" as const;
+      }
+      await tx.transaction.deleteMany({ where: { userId } });
+      await tx.contact.deleteMany({ where: { userId } });
+      await tx.paymentIntent.updateMany({
+        where: { senderId: userId, status: "pending" },
+        data: { status: "cancelled" },
+      });
+      return tx.user.update({
+        where: { id: userId },
+        data: {
+          walletPublicKey,
+          ledgerResetAt: new Date(),
+          ...(isNewAddress ? { walletAddressSaves: { increment: 1 } } : {}),
+        },
+      });
+    }, LOCKED_TX_OPTIONS);
+
+    if (user === "limit") {
+      sendWalletLimitReached(res);
+      return;
+    }
+    if (!user) {
+      sendWalletAlreadyUsed(res);
+      return;
+    }
+    res.status(200).json({ user: serializeUser(user), reset: true });
+  } catch (err) {
+    // Two users saving the same address at the same moment: the unique index stops the second
+    // (inside the wipe transaction too, which then rolls back: nothing is deleted).
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
+      sendWalletAlreadyUsed(res);
+      return;
+    }
+    next(err);
+  }
+}
+
+/**
+ * GET /api/users/me
+ * Return the signed-in user (from the session token). The frontend calls it on startup
+ * to restore a session after a page reload or a Pi Wallet round-trip.
+ */
+export async function getMe(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.user!.id } });
+    if (!user) {
+      res.status(401).json({ error: "UNAUTHORIZED", message: "User not found" });
+      return;
+    }
+    res.status(200).json({ user: serializeUser(user) });
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/users/logout
+ * End the current session: delete the Session row this request authenticated with.
+ * Other sessions of the same user (other devices) keep working.
+ */
+export async function logout(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    await prisma.session.deleteMany({ where: { id: req.sessionId!, userId: req.user!.id } });
+    res.status(204).end();
+  } catch (err) {
+    next(err);
+  }
+}
+
+/**
+ * POST /api/users/me/automatic-fetches
+ * Counts one Automatic fetch. The Automatic Transaction screen calls it once per scan, after
+ * the scan's entries are saved, and only when the scan added at least one entry (a scan that
+ * adds 0 is free). Counted atomically: never past AUTOMATIC_FETCH_LIMIT, even with two scans
+ * finishing at once. At the limit → 403 AUTOMATIC_FETCH_LIMIT. 200 { user } with the new count.
+ */
+export async function countAutomaticFetch(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const userId = req.user!.id;
+    const { count } = await prisma.user.updateMany({
+      where: { id: userId, automaticFetches: { lt: AUTOMATIC_FETCH_LIMIT } },
+      data: { automaticFetches: { increment: 1 } },
+    });
+    if (count === 0) {
+      sendAutomaticFetchLimitReached(res);
+      return;
+    }
+    const user = await prisma.user.findUniqueOrThrow({ where: { id: userId } });
+    res.status(200).json({ user: serializeUser(user) });
+  } catch (err) {
+    next(err);
+  }
+}

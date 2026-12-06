@@ -1,0 +1,52 @@
+import { Router } from "express";
+import { countAutomaticFetch, getMe, getOrCreateUser, logout, updateMyWallet, updateUser } from "../controllers/users.controller";
+import { sessionAuth } from "../middleware/auth";
+import { validate } from "../middleware/validate";
+import { getUserSchema, updateUserSchema, updateWalletSchema } from "../schemas/user.schema";
+import { authLimiter, readLimiter, writeLimiter } from "../middleware/rateLimiter";
+
+const router = Router();
+
+// Authenticated: save the user's own public Pi wallet address (Settings -> Profile).
+// sessionAuth runs first so the write limit is counted per user, not per IP.
+router.put(
+  "/me/wallet",
+  sessionAuth,
+  writeLimiter,
+  validate(updateWalletSchema),
+  updateMyWallet
+);
+
+// Authenticated: count one Automatic fetch (a scan that added at least one entry).
+router.post("/me/automatic-fetches", sessionAuth, writeLimiter, countAutomaticFetch);
+
+// Authenticated: the signed-in user (restores the session after a page reload).
+// Must stay above GET /:walletAddress, or "me" would be taken as a wallet address.
+router.get("/me", sessionAuth, readLimiter, getMe);
+
+// Authenticated: sign out (deletes the current session only).
+router.post("/logout", sessionAuth, writeLimiter, logout);
+
+// Express also runs GET handlers for HEAD. A HEAD must not create a user or a session.
+router.head("/:walletAddress", (_req, res) => {
+  res.set("Allow", "GET").status(405).end();
+});
+
+// Unauthenticated: login / upsert user.
+router.get(
+  "/:walletAddress",
+  authLimiter,
+  validate(getUserSchema),
+  getOrCreateUser
+);
+
+// Authenticated: update profile.
+router.put(
+  "/:walletAddress",
+  sessionAuth,
+  writeLimiter,
+  validate(updateUserSchema),
+  updateUser
+);
+
+export default router;
