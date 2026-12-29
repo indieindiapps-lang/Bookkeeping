@@ -1,4 +1,4 @@
-import logo from "../assets/favicon.svg";
+import logo from "../assets/app-icon.svg";
 
 interface BookkeepingLogoProps {
   compact?: boolean;
