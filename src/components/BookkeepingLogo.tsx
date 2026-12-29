@@ -21,7 +21,7 @@ export function BookkeepingLogo({ compact = false, large = false, bigger = false
     <img
       src={logo}
       alt="Bookkeeping"
-      className={compact ? `${bigger ? "w-11 h-11" : "w-10 h-10"} relative left-3 object-contain flex-shrink-0` : "w-20 h-20 object-contain drop-shadow-md"}
+      className={compact ? `${bigger ? "w-[46px] h-[46px]" : "w-[42px] h-[42px]"} relative left-3 object-contain flex-shrink-0` : "w-20 h-20 object-contain drop-shadow-md"}
     />
   );
 }
